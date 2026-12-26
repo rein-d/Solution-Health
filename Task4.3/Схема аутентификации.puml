@@ -1,0 +1,63 @@
+@startuml
+title Аутентификация пациента: OAuth 2.0 Authorization Code + PKCE и OIDC
+
+autonumber
+hide footbox
+skinparam shadowing false
+skinparam defaultTextAlignment center
+skinparam ParticipantPadding 10
+skinparam MessagePadding 8
+skinparam sequenceMessageAlign center
+skinparam responseMessageBelowArrow true
+
+actor "Пациент" as User
+participant "Мобильное приложение\nпубличный клиент" as App
+participant "Системный браузер\nASWebAuthenticationSession\nили Chrome Custom Tabs" as Browser
+participant "Identity Provider\nOAuth 2.0 / OIDC" as Idp
+participant "API Gateway" as Gateway
+participant "BFF / API записей" as Api
+
+App -> App: Создаёт code_verifier, code_challenge = S256(code_verifier),\nstate и nonce
+App -> Browser: Открывает /authorize\nclient_id, redirect_uri, scope openid appointments:read,\ncode_challenge, code_challenge_method=S256, state, nonce
+Browser -> Idp: GET /authorize
+Idp --> Browser: Страница входа и MFA
+User -> Browser: Вводит логин и подтверждает MFA\nили использует passkey
+Browser -> Idp: Подтверждение входа
+Idp --> Browser: 302 redirect_uri?code=...&state=...
+Browser --> App: code и state
+App -> App: Проверяет state
+App -> Idp: POST /token\ngrant_type=authorization_code, code,\ncode_verifier, client_id, redirect_uri
+Idp -> Idp: Проверяет код, PKCE и redirect_uri
+Idp --> App: access_token JWT, refresh_token, id_token, expires_in
+note right of App
+  access_token — JWT на 10 минут.
+  refresh_token — до 30 дней, ротация при каждом обновлении.
+  Токены сохраняются в Keychain или Android Keystore.
+end note
+App -> App: Проверяет подпись и claims id_token
+
+App -> Gateway: GET /api/v1/appointments\nAuthorization: Bearer access_token\nHTTPS, TLS 1.2+ или TLS 1.3
+Gateway -> Idp: GET /.well-known/jwks.json\nкэширует публичные ключи
+Idp --> Gateway: JWKS
+Gateway -> Gateway: Проверяет подпись JWT, iss, aud, exp, scope
+Gateway -> Api: sub как patient_id, scope, traceId\nсам JWT не передаётся
+Api --> Gateway: 200: данные только этого пациента
+Gateway --> App: 200: JSON ответа
+
+opt access_token истёк: получен 401
+  App -> Idp: POST /token\ngrant_type=refresh_token, refresh_token, client_id
+  Idp -> Idp: Проверяет refresh_token, ротирует его,\nстарый токен отзывает
+  Idp --> App: новый access_token и новый refresh_token
+  App -> App: Обновляет токены в защищённом хранилище
+end
+
+User -> App: Выход из приложения
+App -> Idp: POST /revoke: refresh_token
+App -> App: Удаляет access_token, refresh_token и локальные данные
+
+note over App, Gateway
+  Access token передаётся только в заголовке Authorization: Bearer по HTTPS.
+  Refresh token — только на token endpoint провайдера.
+  В URL, cookie, логах и аналитике токены не передаются.
+end note
+@enduml

@@ -1,0 +1,81 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+
+title Целевая интеграционная архитектура «Здоровье+», C4 Level 1
+
+hide stereotype
+skinparam LegendBackgroundColor #F7F7F7
+skinparam LegendFontColor #222222
+skinparam LegendBorderColor #888888
+
+AddSystemTag("new", $bgColor="#2E7D32", $fontColor="#FFFFFF", $borderColor="#1B5E20", $legendText="новый компонент")
+AddRelTag("async", $textColor="#8A4B08", $lineColor="#C56A00", $lineStyle=DashedLine(), $legendText="асинхронный поток")
+
+Person(patient, "Пациент", "Записывается, получает результаты, оплачивает услуги, управляет полисами ДМС")
+Person(doctor, "Врач", "Управляет расписанием, просматривает карточки пациентов и результаты")
+Person(labTech, "Лаборант", "Контролирует загрузку результатов в LIS, только чтение")
+
+System(mobileApp, "Мобильное приложение", "Новый клиентский актор: запись, оплата, полисы, результаты, push-уведомления", $tags="new")
+System(webPortal, "Веб-портал", "Существующий интерфейс пациентов, врачей и администраторов, переводится на общий шлюз")
+
+Enterprise_Boundary(hplus, "Здоровье+ — целевой ИТ-ландшафт") {
+
+  System(apiGateway, "API Gateway", "Единая точка входа: TLS, проверка JWT, rate limiting, маршрутизация, X-Request-ID", $tags="new")
+  System(idp, "Платформа идентификации", "OIDC, OAuth2, MFA: вход пациента, access и refresh-токены, M2M-токены", $tags="new")
+  System(bff, "BFF, Experience API", "Композиция ответов и контракты для мобильного приложения и портала, без собственных бизнес-данных", $tags="new")
+  System(booking, "Сервис записи и оплаты", "Saga-оркестратор: шаги записи, состояние процесса, компенсации и платёж", $tags="new")
+  System(policyService, "Сервис полисов", "Anti-Corruption Layer для 1С: нормализация, кэш, rate limiting и circuit breaker", $tags="new")
+  System(labIngress, "Лабораторный шлюз", "Приём файлов анализаторов, проверка формата и контрольной суммы, повторы, карантин, загрузка в LIS", $tags="new")
+  System(labResults, "Сервис лабораторных результатов", "Идемпотентный приём из LIS, пациентская витрина, резервирование лабораторного слота", $tags="new")
+  System(kafka, "Шина доменных событий", "Kafka и Schema Registry: топики по доменам, хранение, replay, consumer groups", $tags="new")
+  System(observability, "Наблюдаемость", "OpenTelemetry: трассы, метрики, логи и алерты; единый traceId на весь сценарий", $tags="new")
+
+  System(schedule, "Расписание", "Существующая система: слоты, записи; PostgreSQL, чтение с реплик и кэша, запись пациента через оркестратор")
+  System(crm, "CRM", "Существующая система: карточка пациента, история; результаты и записи обновляются проекциями событий")
+  System(lis, "LIS (лабораторная)", "Существующая система — источник результатов анализов; SOAP, FTP и REST")
+  System(policies1c, "1С: Полисы", "Существующая система — источник полисов; HTTP-шлюз, обращения только через сервис полисов")
+  System(notifications, "Уведомления", "Существующая система: push, SMS и email; потребитель событий с отдельными очередями и DLQ")
+}
+
+System_Ext(payment, "Платёжный шлюз", "Внешний поставщик, REST API")
+System_Ext(analyzers, "Лабораторные анализаторы", "Существующее оборудование: автоматическая выгрузка результатов файлами")
+
+Rel(patient, mobileApp, "Пользуется приложением", "UI")
+Rel(doctor, webPortal, "Ведёт расписание, смотрит карточки и результаты", "HTTPS")
+Rel(labTech, lis, "Контролирует результаты", "UI или API")
+
+Rel(mobileApp, apiGateway, "I-01. Все операции приложения", "HTTPS/REST, синхронно")
+Rel(mobileApp, idp, "I-02. Вход и обновление токенов", "OAuth2/OIDC, Authorization Code + PKCE")
+Rel(webPortal, apiGateway, "I-03. Веб-сценарии пациентов и сотрудников", "HTTPS/REST, синхронно")
+Rel(apiGateway, idp, "I-04. Проверка access token по JWKS", "OAuth2/OIDC, JWT")
+Rel(apiGateway, bff, "I-05. Маршрутизация с контекстом пользователя", "REST или gRPC, синхронно")
+Rel(bff, schedule, "I-06. Поиск врачей, свободные слоты, расписание врача", "REST/HTTPS, синхронно")
+Rel(bff, crm, "I-07. Карточка пациента, история, данные профиля", "REST/HTTPS, синхронно")
+Rel(bff, booking, "I-08. Создание, отмена, перенос записи и статус процесса", "REST/HTTPS, синхронно, Idempotency-Key, 202 Accepted")
+Rel(bff, labResults, "I-09. Мои результаты анализов", "REST/HTTPS, синхронно, cursor-пагинация")
+Rel(bff, policyService, "I-10. Мой полис и его статус", "REST/HTTPS, синхронно")
+Rel(booking, schedule, "I-11. Резерв и освобождение слота", "REST/HTTPS, синхронно, идемпотентно, timeout, retry, circuit breaker")
+Rel(booking, policyService, "I-12. Проверка полиса", "REST/HTTPS, синхронно, timeout, circuit breaker")
+Rel(booking, payment, "I-13. Оплата, возврат и сверка статуса", "HTTPS/REST, синхронно, Idempotency-Key, circuit breaker")
+Rel(booking, labResults, "I-14. Резерв и освобождение лабораторного слота", "REST/HTTPS, синхронно, идемпотентно")
+Rel(booking, kafka, "I-15. События записи и платежа", "Transactional Outbox, at-least-once", $tags="async")
+Rel(policyService, policies1c, "I-16. Проверка и прикрепление полиса", "HTTP через защищённый шлюз, синхронно только при промахе кэша")
+Rel(lis, labResults, "I-17. Готовый результат анализа", "REST/JSON, синхронный запрос-ответ, идемпотентный приём")
+Rel(labResults, lis, "I-18. Резерв и освобождение лабораторного слота", "SOAP/HTTPS, синхронно")
+Rel(labResults, kafka, "I-19. Событие LabResultReady", "Transactional Outbox, at-least-once", $tags="async")
+Rel(kafka, notifications, "I-20. События для push, SMS и email", "Pub/Sub, асинхронно, группы потребителей, DLQ", $tags="async")
+Rel(kafka, crm, "I-21. Проекции результатов и записей", "Pub/Sub, асинхронно, идемпотентный consumer", $tags="async")
+Rel(notifications, patient, "Push, SMS, email", "Асинхронно", $tags="async")
+Rel(apiGateway, observability, "I-22. Телеметрия: OTLP от всех новых компонентов", "Асинхронно", $tags="async")
+Rel(analyzers, labIngress, "I-23. Файлы результатов анализов", "SFTP, асинхронно, пакетно")
+Rel(labIngress, lis, "I-24. Идемпотентная загрузка результата в LIS", "SOAP/HTTPS, синхронно с подтверждением, retry")
+
+legend right
+Новые компоненты выделены зелёным цветом.
+Существующие системы — синим.
+Внешние системы и оборудование — серым.
+Сплошная стрелка — синхронный вызов.
+Оранжевый пунктир — асинхронный поток.
+endlegend
+
+@enduml
