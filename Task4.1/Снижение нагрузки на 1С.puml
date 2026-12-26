@@ -1,0 +1,42 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+
+title Снижение нагрузки на 1С: сервис полисов и кэш, C4 Level 1
+
+hide stereotype
+skinparam LegendBackgroundColor #F7F7F7
+skinparam LegendFontColor #222222
+skinparam LegendBorderColor #888888
+
+AddSystemTag("new", $bgColor="#2E7D32", $fontColor="#FFFFFF", $borderColor="#1B5E20", $legendText="новый компонент")
+
+Person(patient, "Пациент", "Записывается к врачу, смотрит свой полис и его статус")
+
+System(mobileApp, "Мобильное приложение", "Новый клиентский канал пациента", $tags="new")
+System(webPortal, "Веб-портал", "Существующий интерфейс пациентов и сотрудников")
+
+Enterprise_Boundary(hplus, "Здоровье+ — целевой ИТ-ландшафт") {
+  System(apiGateway, "API Gateway", "Единая точка входа: TLS, проверка JWT, rate limiting, маршрутизация", $tags="new")
+  System(bff, "BFF, Experience API", "Контракты и композиция ответов для приложения и портала", $tags="new")
+  System(booking, "Сервис записи и оплаты", "Saga-оркестратор: проверка полиса перед оплатой и подтверждением записи", $tags="new")
+  System(policyService, "Сервис полисов", "Единственная точка вызова 1С: cache-aside, single-flight, TTL, лимит 40 RPS, тайм-аут 1.5 с, circuit breaker", $tags="new")
+  System(policyCache, "Кэш полисов", "Redis: нормализованные ответы, TTL 5 минут и 1 минута, джиттер 20 процентов, блокировки single-flight, счётчики лимита", $tags="new")
+  System(policies1c, "1С: Полисы", "Существующая система — источник истины о полисе; обращения только при промахе кэша или обновлении")
+}
+
+Rel(patient, mobileApp, "Пользуется приложением", "UI")
+Rel(mobileApp, apiGateway, "Карточка полиса и его статус", "HTTPS/REST, синхронно")
+Rel(webPortal, apiGateway, "Полис и статус для пациентов и сотрудников", "HTTPS/REST, синхронно")
+Rel(apiGateway, bff, "Проверенный запрос с контекстом пользователя", "REST или gRPC, синхронно")
+Rel(bff, policyService, "Повторные чтения карточки и статуса полиса", "REST/HTTPS, синхронно")
+Rel(booking, policyService, "Проверка полиса в сценарии записи", "REST/HTTPS, синхронно, Idempotency-Key")
+Rel(policyService, policyCache, "Чтение и запись нормализованного результата", "Redis, синхронно, single-flight")
+Rel(policyService, policies1c, "Только промах кэша или обновление полиса", "HTTP(S), синхронно, тайм-аут 1.5 с, 1 повтор 300 мс, лимит 40 RPS, circuit breaker")
+
+legend right
+Новые компоненты выделены зелёным цветом.
+Существующие системы — синим.
+Сплошная стрелка — синхронный вызов.
+endlegend
+
+@enduml

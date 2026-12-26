@@ -1,0 +1,327 @@
+openapi: 3.2.0
+
+info:
+  title: Здоровье+ — API записей пациента
+  version: 1.0.0
+  license:
+    name: Proprietary
+    url: https://healthplus.example/terms-of-use
+  description: >-
+    Фрагмент спецификации мобильного API «Здоровья+». Описывает получение
+    пациентом списка своих предстоящих записей к врачу. Пациент определяется
+    по access token; параметра с идентификатором пациента в запросе нет.
+
+servers:
+  - url: https://api.healthplus.example
+    description: Продуктивный контур
+
+tags:
+  - name: Appointments
+    description: Записи пациента к врачам
+
+security:
+  - patientOAuth2:
+      - appointments:read
+
+paths:
+  /api/v1/appointments:
+    get:
+      tags:
+        - Appointments
+      operationId: listMyUpcomingAppointments
+      summary: Получить список своих предстоящих записей к врачу
+      description: >-
+        Возвращает только записи пациента, идентификатор которого следует из
+        access token. По умолчанию возвращаются предстоящие записи
+        (статус upcoming), отсортированные по времени начала, затем по
+        идентификатору. История записей доступна только при явном выборе
+        соответствующего статуса.
+      security:
+        - patientOAuth2:
+            - appointments:read
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: >-
+            Фильтр по статусу записи. upcoming — предстоящие записи,
+            completed — завершённые, cancelled — отменённые. Если параметр не
+            передан, используется upcoming.
+          schema:
+            type: string
+            enum:
+              - upcoming
+              - completed
+              - cancelled
+            default: upcoming
+        - name: limit
+          in: query
+          required: false
+          description: Максимальное число записей в ответе.
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: offset
+          in: query
+          required: false
+          description: Количество записей, которое нужно пропустить от начала выборки.
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Список записей получен.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppointmentListResponse'
+              examples:
+                upcomingAppointments:
+                  summary: Две предстоящие записи на первой странице
+                  dataValue:
+                    items:
+                      - id: appt_01J6X8K4Z9R2T5V7M3N6Q8P1
+                        status: upcoming
+                        startsAt: '2027-01-15T09:30:00+03:00'
+                        endsAt: '2027-01-15T10:00:00+03:00'
+                        doctor:
+                          id: doc_1024
+                          fullName: Иванова Мария Сергеевна
+                          specialty: Терапевт
+                        service:
+                          id: srv_terapy_consult
+                          name: Консультация терапевта
+                        clinic:
+                          id: clinic_msk_1
+                          name: Здоровье+ на Тверской
+                          address: Москва, ул. Тверская, 1
+                        paymentStatus: paid
+                      - id: appt_01J6X8K5A1B2C3D4E5F6G7H8
+                        status: upcoming
+                        startsAt: '2027-01-20T14:00:00+03:00'
+                        endsAt: '2027-01-20T14:30:00+03:00'
+                        doctor:
+                          id: doc_2048
+                          fullName: Петров Алексей Николаевич
+                          specialty: Кардиолог
+                        service:
+                          id: srv_cardio_consult
+                          name: Консультация кардиолога
+                        clinic:
+                          id: clinic_msk_1
+                          name: Здоровье+ на Тверской
+                          address: Москва, ул. Тверская, 1
+                        paymentStatus: pending
+                    pagination:
+                      limit: 20
+                      offset: 0
+                      total: 42
+                      hasNext: true
+        '401':
+          description: >-
+            Access token отсутствует, просрочен, недействителен либо не содержит
+            требуемый scope appointments:read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                unauthenticated:
+                  summary: Токен отсутствует или недействителен
+                  dataValue:
+                    error:
+                      code: UNAUTHENTICATED
+                      message: Требуется действительный access token пациента.
+                      traceId: 01J6X8K7TRACE00000000000001
+        '500':
+          description: >-
+            Внутренняя ошибка сервиса. Детали ошибки не раскрываются, для поиска
+            причины используется traceId.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                internalError:
+                  summary: Непредвиденная ошибка сервиса
+                  dataValue:
+                    error:
+                      code: INTERNAL_ERROR
+                      message: Не удалось получить список записей. Повторите попытку позже.
+                      traceId: 01J6X8K7TRACE00000000000002
+
+components:
+  securitySchemes:
+    patientOAuth2:
+      type: oauth2
+      description: >-
+        OAuth 2.0 Authorization Code с PKCE. Access token передаётся в заголовке
+        Authorization: Bearer. Срок жизни access token короткий; refresh token
+        выдаётся только приложению и хранится в защищённом хранилище устройства.
+      flows:
+        authorizationCode:
+          authorizationUrl: https://auth.healthplus.example/oauth2/authorize
+          tokenUrl: https://auth.healthplus.example/oauth2/token
+          refreshUrl: https://auth.healthplus.example/oauth2/token
+          scopes:
+            appointments:read: Чтение списка собственных записей к врачу
+  schemas:
+    AppointmentListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - pagination
+      properties:
+        items:
+          type: array
+          description: Записи на текущей странице.
+          items:
+            $ref: '#/components/schemas/Appointment'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+    Appointment:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - status
+        - startsAt
+        - endsAt
+        - doctor
+        - service
+        - clinic
+        - paymentStatus
+      properties:
+        id:
+          type: string
+          pattern: '^appt_[A-Za-z0-9_-]+$'
+          description: Идентификатор записи в сервисе записи.
+        status:
+          type: string
+          enum:
+            - upcoming
+            - completed
+            - cancelled
+          description: Текущий статус записи.
+        startsAt:
+          type: string
+          format: date-time
+          description: Дата и время начала приёма со смещением часового пояса.
+        endsAt:
+          type: string
+          format: date-time
+          description: Дата и время окончания приёма.
+        doctor:
+          $ref: '#/components/schemas/Doctor'
+        service:
+          $ref: '#/components/schemas/Service'
+        clinic:
+          $ref: '#/components/schemas/Clinic'
+        paymentStatus:
+          type: string
+          enum:
+            - paid
+            - pending
+            - refunded
+          description: Статус оплаты записи.
+    Doctor:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - fullName
+        - specialty
+      properties:
+        id:
+          type: string
+          description: Идентификатор врача.
+        fullName:
+          type: string
+          description: ФИО врача.
+        specialty:
+          type: string
+          description: Специальность врача.
+    Service:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+      properties:
+        id:
+          type: string
+          description: Идентификатор услуги.
+        name:
+          type: string
+          description: Название услуги.
+    Clinic:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - address
+      properties:
+        id:
+          type: string
+          description: Идентификатор клиники.
+        name:
+          type: string
+          description: Название клиники.
+        address:
+          type: string
+          description: Адрес клиники.
+    Pagination:
+      type: object
+      additionalProperties: false
+      required:
+        - limit
+        - offset
+        - total
+        - hasNext
+      properties:
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: Размер страницы, совпадающий с параметром limit запроса.
+        offset:
+          type: integer
+          minimum: 0
+          description: Смещение начала страницы, совпадающее с параметром offset запроса.
+        total:
+          type: integer
+          minimum: 0
+          description: Общее количество записей, подходящих под фильтр.
+        hasNext:
+          type: boolean
+          description: Истина, если offset + limit меньше total и есть следующая страница.
+    Error:
+      type: object
+      additionalProperties: false
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required:
+            - code
+            - message
+            - traceId
+          properties:
+            code:
+              type: string
+              description: Машиночитаемый код ошибки.
+            message:
+              type: string
+              description: Понятное человеку сообщение без внутренних деталей.
+            traceId:
+              type: string
+              description: Идентификатор для поиска инцидента в трассировке.

@@ -1,0 +1,94 @@
+digraph result_flow {
+  graph [rankdir=TB, bgcolor="white", pad="0.25", nodesep="0.32", ranksep="0.38", splines=spline, overlap=false, fontname="Segoe UI", fontsize=14, label="Поток результата анализа: от готовности в LIS до появления в мобильном приложении", labelloc=t];
+  node [shape=box, style="rounded,filled", fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.3, fontname="Segoe UI", fontsize=11, margin="0.12,0.07"];
+  edge [fontname="Segoe UI", fontsize=9, color="#546E7A", fontcolor="#263238", arrowsize=0.75];
+
+  subgraph cluster_lis {
+    label="Контур LIS";
+    style="rounded,dashed";
+    color="#78909C";
+    fontcolor="#37474F";
+    fontsize=12;
+
+    lis_ready [label="1. Результат проверен и готов в LIS\nversion = N", fillcolor="#ECEFF1", color="#546E7A"];
+    lis_commit [label="2. Одна транзакция LIS:\nрезультат + запись в outbox\n(eventId, resultId, patientId, version)", fillcolor="#ECEFF1", color="#546E7A"];
+    relay [label="3. LIS Outbox Relay:\nпрочитать запись, POST в Ingest API\nHTTPS, mTLS, OAuth2 Client Credentials", fillcolor="#ECEFF1", color="#546E7A"];
+    relay_sent [label="4. 2xx получено:\nотметить запись отправленной", fillcolor="#E8F5E9", color="#2E7D32"];
+    http_ok [shape=diamond, fillcolor="#FFF8E1", color="#F9A825", label="Ответ 2xx?"];
+    relay_retry [shape=box, style="rounded,filled,dashed", fillcolor="#FFF3E0", color="#EF6C00", label="Тайм-аут или 5xx:\nоставить запись в outbox,\nповторить с тем же eventId\nи backoff"];
+    relay_bad [shape=box, style="rounded,filled", fillcolor="#FFEBEE", color="#C62828", label="Ошибка 4xx:\nзапись остаётся в outbox\nв статусе ошибки, алерт"];
+  }
+
+  subgraph cluster_results {
+    label="Сервис лабораторных результатов";
+    style="rounded,filled";
+    color="#66BB6A";
+    fillcolor="#F7FBF7";
+    fontcolor="#1B5E20";
+    fontsize=12;
+
+    ingest [label="5. Ingest API:\nпроверить сертификат, токен,\nJSON Schema и обязательные поля"];
+    valid [shape=diamond, fillcolor="#FFF8E1", color="#F9A825", label="Данные и права\nкорректны?"];
+    reject [shape=box, style="rounded,filled", fillcolor="#FFEBEE", color="#C62828", label="Ответ 4xx, журнал и алерт;\nзапись не подтверждена"];
+    duplicate [shape=diamond, fillcolor="#FFF8E1", color="#F9A825", label="eventId уже\nв inbox?"];
+    dup_ack [label="Вернуть 2xx duplicate.\nНичего не менять", fillcolor="#E8F5E9"];
+    newer [shape=diamond, fillcolor="#FFF8E1", color="#F9A825", label="version новее\nсохранённой?"];
+    stale_ack [label="Отметить eventId обработанным.\nВернуть 2xx stale, данные не менять", fillcolor="#E8F5E9"];
+    db_tx [shape=box, style="rounded,filled", fillcolor="#E3F2FD", color="#1565C0", label="6. Одна транзакция PostgreSQL:\nINSERT inbox(eventId)\n+ UPSERT канонического результата\n+ INSERT outbox LabResultAvailable"];
+    committed [label="7. COMMIT, затем 2xx Accepted.\nОтвет только после фиксации в БД"];
+    publisher [label="8. Outbox Publisher:\nпрочитать LabResultAvailable\nи опубликовать в Kafka\nkey=resultId, acks=all, idempotent producer"];
+    kafka_ok [shape=diamond, fillcolor="#FFF8E1", color="#F9A825", label="Kafka\nподтвердила?"];
+    pub_retry [shape=box, style="rounded,filled,dashed", fillcolor="#FFF3E0", color="#EF6C00", label="Оставить в outbox\nи повторить с backoff"];
+    published [label="Отметить запись опубликованной", fillcolor="#E8F5E9"];
+  }
+
+  kafka [shape=cylinder, style="filled", fillcolor="#E3F2FD", color="#1565C0", label="9. Kafka topic lab-results.available.v1\nkey = resultId · 3 реплики\nmin.insync.replicas = 2 · retention ≥ 7 дней"];
+
+  proj [label="10. Consumer group results-projection:\nпроверить eventId и version,\nUPSERT витрины, зафиксировать offset\nтолько после COMMIT"];
+  readmodel [shape=cylinder, style="filled", fillcolor="#E3F2FD", color="#1565C0", label="11. PostgreSQL, пациентская витрина\nи служебные таблицы inbox\nиндекс patient_id, ready_at, result_id"];
+  readapi [label="12. Read API:\nGET /api/v1/lab-results\npatientId из access token\ncursor-пагинация, проверка владельца"];
+  app [shape=box, style="rounded,filled", fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8, label="13. Мобильное приложение\nпоказывает результат пациенту"];
+
+  notifications [label="10. Consumer group notifications:\nдедупликация eventId,\npush без значений анализа"];
+  push [label="11. Push-провайдер:\n«Результаты готовы, откройте приложение»"];
+  app_open [label="Пациент открывает раздел\nили нажимает на push"];
+  gateway_bff [label="API Gateway и BFF:\nпроверить JWT, rate limiting,\nпередать patientId из токена"];
+  crm [label="10. Consumer group crm:\nидемпотентно обновить\nкарточку пациента для врача"];
+
+  dlq [shape=box, style="rounded,filled", fillcolor="#FFEBEE", color="#C62828", label="DLQ, алерт и повторная обработка\nпосле исчерпания повторов"];
+
+  lis_ready -> lis_commit -> relay -> http_ok;
+  http_ok -> relay_sent [label="да"];
+  http_ok -> relay_retry [label="нет", color="#EF6C00", fontcolor="#BF360C"];
+  http_ok -> relay_bad [label="4xx", color="#C62828", fontcolor="#B71C1C"];
+  relay_retry -> relay [style=dashed, color="#EF6C00", label="следующая попытка"];
+  relay_sent -> ingest;
+
+  ingest -> valid;
+  valid -> reject [label="нет", color="#C62828", fontcolor="#B71C1C"];
+  valid -> duplicate [label="да"];
+  duplicate -> dup_ack [label="да"];
+  duplicate -> newer [label="нет"];
+  newer -> stale_ack [label="нет"];
+  newer -> db_tx [label="да"];
+  db_tx -> committed -> publisher -> kafka_ok;
+  kafka_ok -> published [label="да"];
+  kafka_ok -> pub_retry [label="нет", color="#EF6C00", fontcolor="#BF360C"];
+  pub_retry -> publisher [style=dashed, color="#EF6C00", label="повтор"];
+  published -> kafka;
+
+  kafka -> proj [label="событие"];
+  kafka -> notifications [label="событие"];
+  kafka -> crm [label="событие"];
+  proj -> readmodel [label="записать новую версию"];
+  readmodel -> readapi [label="чтение"];
+  readapi -> app [label="200 OK: результат"];
+  notifications -> push [label="отправить"];
+  push -> app_open [label="push-сигнал", style=dashed];
+  app_open -> gateway_bff [label="GET /api/v1/lab-results"];
+  gateway_bff -> readapi [label="запрос списка или карточки", style=dashed];
+
+  proj -> dlq [label="ошибка после повторов", style=dashed, color="#C62828", fontcolor="#B71C1C"];
+  notifications -> dlq [label="ошибка после повторов", style=dashed, color="#C62828", fontcolor="#B71C1C"];
+  crm -> dlq [label="ошибка после повторов", style=dashed, color="#C62828", fontcolor="#B71C1C"];
+}

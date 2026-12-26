@@ -1,0 +1,97 @@
+@startuml
+title Успешный сценарий: запись к врачу с оплатой и резервированием сдачи анализов
+
+autonumber
+hide footbox
+skinparam shadowing false
+skinparam defaultTextAlignment center
+skinparam ParticipantPadding 10
+skinparam MessagePadding 8
+skinparam sequenceMessageAlign center
+skinparam responseMessageBelowArrow true
+
+actor "Пациент" as Patient
+participant "Мобильное\nприложение" as App
+participant "API Gateway" as Gateway
+participant "BFF" as Bff
+participant "Оркестратор записи\nSaga Orchestrator" as Orchestrator
+database "PostgreSQL\nидемпотентность\nи состояние Saga" as SagaDb
+participant "Расписание" as Schedule
+participant "Сервис полисов" as Policy
+participant "Платёжный шлюз\n(внешний)" as Payment
+participant "Сервис лабораторных\nрезультатов" as Lab
+participant "LIS" as Lis
+participant "Kafka\nсобытия через Outbox" as Kafka
+participant "Сервис\nуведомлений" as Notify
+
+Patient -> App: Выбирает врача, слот, услугу\nи время сдачи биоматериала
+App -> App: Создаёт Idempotency-Key = UUID\nна одну операцию и хранит до ответа
+App -> Gateway: POST /api/v1/appointments\nIdempotency-Key, Bearer token, параметры записи
+note right of Gateway: JWT, права и rate limiting проверены
+Gateway -> Bff: Idempotency-Key, patientId из токена,\nтело запроса
+Bff -> Orchestrator: POST /internal/v1/appointment-sagas\nIdempotency-Key, patientId, параметры записи
+activate Orchestrator
+Orchestrator -> SagaDb: INSERT (idempotency_key, patient_id,\nrequest_hash, saga_id, state=CREATED)\nUNIQUE(idempotency_key)
+SagaDb -->> Orchestrator: sagaId
+note right of SagaDb
+  Повтор с тем же ключом и тем же телом:
+  вернуть сохранённый sagaId и статус,
+  шаги не повторять. Тот же ключ
+  с другим телом или пациентом: 409.
+end note
+Orchestrator -->> Bff: 202 Accepted {sagaId, statusUrl}
+Bff -->> Gateway: 202 Accepted
+Gateway -->> App: 202 Accepted
+App -->> Patient: Экран «Запись обрабатывается»
+
+== Фоновая обработка Saga ==
+
+Orchestrator -> SagaDb: state = SLOT_RESERVING
+Orchestrator -> Schedule: POST /internal/v1/reservations\nIdempotency-Key = sagaId:slot\nslotId, sagaId
+Schedule -> Schedule: Проверить слот и создать\nудержание с TTL в локальной транзакции
+Schedule -->> Orchestrator: 201 {reservationId, expiresAt}
+Orchestrator -> SagaDb: reservationId, state = SLOT_RESERVED
+
+Orchestrator -> Policy: POST /internal/v1/policies/check\npatientId, policyId, serviceId, sagaId
+Policy -> Policy: Проверка валидности: кэш,\nпри промахе — 1С, timeout и circuit breaker
+Policy -->> Orchestrator: 200 {valid: true, coveragePercent}
+Orchestrator -> SagaDb: state = POLICY_VALID
+
+Orchestrator -> Payment: POST /payments/authorize\nIdempotency-Key = sagaId:payment:authorize\namount, currency, paymentToken
+Payment -->> Orchestrator: 200 {authorizationId, status=AUTHORIZED, expiresAt}
+Orchestrator -> SagaDb: authorizationId, state = PAYMENT_AUTHORIZED
+
+Orchestrator -> Lab: POST /internal/v1/lab-slot-reservations\nIdempotency-Key = sagaId:lab\nlabSlotId, labTestIds
+Lab -> Lis: SOAP ReserveLabSlot\nIdempotency-Key = sagaId:lab
+Lis -->> Lab: 200 {labReservationId, expiresAt}
+Lab -->> Orchestrator: 201 {labReservationId, expiresAt}
+Orchestrator -> SagaDb: labReservationId, state = LAB_RESERVED
+
+Orchestrator -> Payment: POST /payments/{authorizationId}/capture\nIdempotency-Key = sagaId:payment:capture
+Payment -->> Orchestrator: 200 {paymentId, status=CAPTURED}
+note right of Payment: Точка невозврата: деньги списаны.\nПосле неё только повторяемые подтверждения.
+Orchestrator -> SagaDb: paymentId, state = PAYMENT_CAPTURED
+
+Orchestrator -> Schedule: POST /internal/v1/reservations/{reservationId}/confirm\nIdempotency-Key = sagaId:slot:confirm
+Schedule -->> Orchestrator: 200 {appointmentId, status=CONFIRMED}
+Orchestrator -> Lab: POST /internal/v1/lab-slot-reservations/{labReservationId}/confirm\nIdempotency-Key = sagaId:lab:confirm
+Lab -> Lis: SOAP ConfirmLabSlot\nIdempotency-Key = sagaId:lab:confirm
+Lis -->> Lab: 200 {status=CONFIRMED}
+Lab -->> Orchestrator: 200 {status=CONFIRMED}
+
+Orchestrator -> SagaDb: COMMIT: state=COMPLETED\nи Outbox: AppointmentBooked,\nPaymentCaptured, LabSlotReserved
+SagaDb -->> Orchestrator: OK
+Orchestrator -> Kafka: Outbox Publisher публикует\nAppointmentBooked, PaymentCaptured, LabSlotReserved
+note right of Kafka: Асинхронно, at-least-once,\nключ sagaId; повтор не создаёт дубль
+Kafka -> Notify: AppointmentBooked
+Notify -->> App: Push или SMS «Запись подтверждена»
+App -->> Patient: Показывает подтверждение и детали записи
+deactivate Orchestrator
+
+note over App, Orchestrator
+  На схеме показан только успешный путь. Статус можно получить
+  через GET /api/v1/appointment-sagas/{sagaId}. Push является
+  только сигналом, итоговый результат хранится в состоянии Saga.
+end note
+
+@enduml
